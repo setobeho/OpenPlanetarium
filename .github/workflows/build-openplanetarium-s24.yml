@@ -1,0 +1,85 @@
+name: Build OpenPlanetarium S24 Ultra APK
+
+on:
+  push:
+    branches:
+      - codex/build-openplanetarium-s24
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the official source
+        uses: actions/checkout@v4
+        with:
+          repository: kenyasue/OpenPlanetarium
+          ref: 39b010b806e030adbc6878aa5ef6b108f8a1e3e1
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.41.6'
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager 'platforms;android-35' 'platforms;android-36' \
+            'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+
+      - name: Build and sign the ARM64 release APK
+        run: |
+          umask 077
+          release_key="$RUNNER_TEMP/openplanetarium-s24-release.p12"
+          OPEN_PLANETARIUM_SIGNING_PASSWORD=$(openssl rand -hex 32)
+          export OPEN_PLANETARIUM_SIGNING_PASSWORD
+          echo "::add-mask::$OPEN_PLANETARIUM_SIGNING_PASSWORD"
+          trap 'rm -f -- "$release_key" android/key.properties' EXIT
+
+          keytool -genkeypair -storetype PKCS12 -keystore "$release_key" \
+            -storepass:env OPEN_PLANETARIUM_SIGNING_PASSWORD \
+            -keypass:env OPEN_PLANETARIUM_SIGNING_PASSWORD \
+            -alias openplanetarium-sideload -dname 'CN=OpenPlanetarium Standalone Release' \
+            -keyalg RSA -keysize 3072 -validity 10000
+
+          cat > android/key.properties <<EOF
+          storeFile=$release_key
+          storePassword=$OPEN_PLANETARIUM_SIGNING_PASSWORD
+          keyAlias=openplanetarium-sideload
+          keyPassword=$OPEN_PLANETARIUM_SIGNING_PASSWORD
+          EOF
+
+          flutter pub get --enforce-lockfile
+          flutter build apk --release --target-platform android-arm64 --split-per-abi
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk OpenPlanetarium-S24-Ultra.apk
+
+      - name: Verify the signature, package and architecture
+        run: |
+          apk=OpenPlanetarium-S24-Ultra.apk
+          build_tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$build_tools/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/apk-signature.txt"
+          grep -Fx 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/apk-signature.txt"
+          "$build_tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/apk-badging.txt"
+          grep -E "^package: name='agency\.catsai\.openplanetarium' " "$RUNNER_TEMP/apk-badging.txt"
+          grep -Fx "native-code: 'arm64-v8a'" "$RUNNER_TEMP/apk-badging.txt"
+          "$build_tools/zipalign" -c -P 16 4 "$apk"
+          sha256sum "$apk"
+
+      - name: Upload the APK as a single file
+        uses: actions/upload-artifact@v7
+        with:
+          path: OpenPlanetarium-S24-Ultra.apk
+          archive: false
+          if-no-files-found: error
